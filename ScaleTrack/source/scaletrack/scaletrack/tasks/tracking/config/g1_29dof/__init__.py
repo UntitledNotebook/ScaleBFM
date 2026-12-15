@@ -32,6 +32,6 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": flat_env_cfg.G1BFMDistillationEnvCfg,
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_distillation_cfg:G1DistillationRunnerCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.pulse_cfg:G1PulseRunnerCfg",
     },
 )

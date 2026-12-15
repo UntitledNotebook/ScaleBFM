@@ -7,11 +7,14 @@ from my_rsl_rl.env import VecEnv
 
 
 class DistillationVecEnvWrapper(VecEnv):
-    """Append the current-frame VAE inputs to an RslRlVecEnvWrapper."""
+    """Append PULSE proprioception to the tracker's observations."""
 
-    def __init__(self, env, cfg: dict | None = None):
+    def __init__(self, env, cfg: dict):
         self.env = env
-        self.observation_config = {"gyro_scale": 0.05, "joint_velocity_scale": 0.05, **(cfg or {})}
+        # Isaac Lab attaches the RGB annotator on the first render, which returns a black frame.
+        if env.render_mode == "rgb_array":
+            self.unwrapped.render()
+        self.observation_config = cfg
         self.motion = self.unwrapped.command_manager.get_term("motion")
         self.robot = self.motion.robot
         self.action_term = self.unwrapped.action_manager.get_term("joint_pos")
@@ -38,6 +41,12 @@ class DistillationVecEnvWrapper(VecEnv):
             "nominal_action_offset": nominal_offset.detach().cpu().tolist(),
             "control_dt": float(self.unwrapped.step_dt),
         }
+
+    @classmethod
+    def from_checkpoint(cls, env, checkpoint: dict):
+        wrapper = cls(env, checkpoint["observation_config"])
+        wrapper.validate_action_config(checkpoint["action_config"])
+        return wrapper
 
     def __getattr__(self, name):
         return getattr(self.env, name)
@@ -74,18 +83,11 @@ class DistillationVecEnvWrapper(VecEnv):
     def _student_observations(self, obs: TensorDict) -> TensorDict:
         # The teacher frame is [gravity, angular velocity, relative q, 0.05 * relative dq].
         gravity, gyro, joint_pos, joint_vel = obs["policy"][:, -1].split([3, 3, 29, 29], dim=-1)
-        velocity_scale = self.observation_config["joint_velocity_scale"]
-        joint_vel = joint_vel * (velocity_scale / 0.05)
+        joint_vel = joint_vel * (self.observation_config["joint_velocity_scale"] / 0.05)
         student_proprio = torch.cat(
             [gravity, gyro * self.observation_config["gyro_scale"], joint_pos, joint_vel, self.last_motor_targets],
             dim=-1,
         )
-        # Recover the same noisy joint state, including per-environment calibration offsets.
-        position_error = self.motion.joint_pos - (joint_pos + self.robot.data.default_joint_pos)
-        velocity_error = (
-            self.motion.joint_vel - self.robot.data.default_joint_vel
-        ) * velocity_scale - joint_vel
         result = obs.copy()
         result["student_proprio"] = student_proprio
-        result["student_target"] = torch.cat([position_error, velocity_error], dim=-1)
         return result

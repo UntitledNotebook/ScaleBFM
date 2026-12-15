@@ -6,6 +6,6 @@
 """Implementation of transitions storage for RL-agent."""
 
 from .rollout_storage import RolloutStorage
-from .distillation_storage import DistillationStorage
+from .pulse_storage import PulseStorage
 
-__all__ = ["RolloutStorage", "DistillationStorage"]
+__all__ = ["RolloutStorage", "PulseStorage"]

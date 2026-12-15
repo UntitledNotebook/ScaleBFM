@@ -9,14 +9,19 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="G1-BFM-Distillation-Tracking")
-parser.add_argument("--teacher_checkpoint", default=None)
-parser.add_argument("--num_envs", type=int, default=None, help="Number of environments per process.")
-parser.add_argument("--max_iterations", type=int, default=None)
-parser.add_argument("--seed", type=int, default=None)
-parser.add_argument("--run_name", default=None)
-parser.add_argument("--experiment_name", default=None)
-parser.add_argument("--logger", choices=("tensorboard", "wandb", "neptune"), default=None)
-parser.add_argument("--log_project_name", default=None)
+parser.add_argument("--teacher_checkpoint")
+parser.add_argument("--test_motion_file", help="Optional motion YAML for independent evaluation.")
+parser.add_argument("--adaptive_sampling", choices=("uniform", "tracking_failure", "kl"))
+parser.add_argument("--num_envs", type=int, help="Number of environments per process.")
+parser.add_argument("--max_iterations", type=int, help="Additional training iterations when resuming.")
+parser.add_argument("--seed", type=int)
+parser.add_argument("--run_name")
+parser.add_argument("--experiment_name")
+parser.add_argument("--resume", action="store_true", default=None)
+parser.add_argument("--load_run", help="Run folder to resume from.")
+parser.add_argument("--checkpoint", dest="load_checkpoint", help="Student checkpoint filename within --load_run.")
+parser.add_argument("--logger", choices=("tensorboard", "wandb", "neptune"))
+parser.add_argument("--log_project_name")
 parser.add_argument("--distributed", action="store_true")
 parser.add_argument("--video", action="store_true")
 parser.add_argument("--video_length", type=int, default=200)
@@ -38,22 +43,28 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
+from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import scaletrack.tasks  # noqa: F401
-from scaletrack.tasks.tracking.config.g1_29dof.agents.rsl_rl_distillation_cfg import G1DistillationRunnerCfg
+from scaletrack.tasks.tracking.config.g1_29dof.agents.pulse_cfg import G1PulseRunnerCfg
 from scaletrack.utils.distillation_wrapper import DistillationVecEnvWrapper
-from my_rsl_rl.runners import DistillationRunner
+from my_rsl_rl.runners import PulseOnPolicyRunner
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
-def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: G1DistillationRunnerCfg):
-    for name in ("max_iterations", "seed", "run_name", "experiment_name", "logger"):
+def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: G1PulseRunnerCfg):
+    for name in (
+        "max_iterations", "seed", "run_name", "experiment_name", "logger",
+        "resume", "load_run", "load_checkpoint", "adaptive_sampling",
+    ):
         value = getattr(args_cli, name)
         if value is not None:
             setattr(agent_cfg, name, value)
     if args_cli.teacher_checkpoint is not None:
         agent_cfg.teacher.checkpoint = args_cli.teacher_checkpoint
+    if not agent_cfg.teacher.checkpoint:
+        parser.error("PULSE needs --teacher_checkpoint or agent.teacher.checkpoint to label student rollouts.")
     if args_cli.log_project_name is not None:
         agent_cfg.wandb_project = args_cli.log_project_name
         agent_cfg.neptune_project = args_cli.log_project_name
@@ -63,6 +74,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: G1DistillationRunnerCfg):
         env_cfg.sim.device = args_cli.device
         agent_cfg.device = args_cli.device
     env_cfg.commands.motion.motion_file = args_cli.motion_file
+    if args_cli.test_motion_file is not None:
+        env_cfg.commands.motion.test_motion_file = args_cli.test_motion_file
     agent_cfg.task_name = args_cli.task
 
     rank = int(os.getenv("RANK", "0"))
@@ -80,10 +93,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: G1DistillationRunnerCfg):
     env_cfg.seed = agent_cfg.seed
     torch.manual_seed(agent_cfg.seed)
 
-    log_dir = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name, agent_cfg.run_name))
-    if rank == 0:
-        dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
-        dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+    log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
+    log_dir = os.path.join(log_root_path, agent_cfg.run_name)
+    # Resolve the source before the new run folder can match the load_run pattern.
+    if agent_cfg.resume:
+        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if args_cli.video and rank == 0:
@@ -95,8 +109,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: G1DistillationRunnerCfg):
             disable_logger=True,
         )
     env = DistillationVecEnvWrapper(RslRlVecEnvWrapper(env), agent_cfg.observation.to_dict())
-    runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    runner = PulseOnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     runner.add_git_repo_to_log(__file__)
+    if agent_cfg.resume:
+        print(f"[INFO] Loading student checkpoint from {resume_path}")
+        runner.load(resume_path)
+    if rank == 0:
+        dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
+        dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
     runner.learn(agent_cfg.max_iterations, init_at_random_ep_len=True)
     env.close()
     if args_cli.distributed:

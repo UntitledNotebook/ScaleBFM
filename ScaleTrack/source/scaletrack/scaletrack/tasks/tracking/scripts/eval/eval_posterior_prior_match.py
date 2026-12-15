@@ -2,14 +2,14 @@ r"""Evaluate PULSE posterior/prior alignment with ScaleTrack Isaac Lab rollouts.
 
 Run from ScaleTrack (using the Isaac Lab Python environment)::
 
-    python scripts/eval/eval_posterior_prior_match.py \
-        --checkpoint logs/rsl_rl/g1_bfm_distillation/<run> \
+    python source/scaletrack/scaletrack/tasks/tracking/scripts/eval/eval_posterior_prior_match.py \
+        --checkpoint logs/rsl_rl/g1_bfm_pulse/<run> \
         --motion_file source/scaletrack/data/example/example.yaml --headless
 
 A checkpoint directory selects its highest-numbered model_<iteration>.pt. Outputs
 are written directly to <checkpoint_dir>/eval/posterior_prior_match/. Re-running
-replaces the summary and plots. Every load requires the complete posterior
-encoder, decoder, and prior; older checkpoints missing weights are rejected.
+replaces the summary and plots. Each checkpoint must include the residual
+posterior, decoder and prior.
 
 Metrics and plots are ported from Humanoid_Pipeline's evaluation script C. OOD
 scores always evaluate posterior means under the learned conditional prior,
@@ -21,13 +21,16 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
-import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 import numpy as np
+
+if __package__:
+    from . import pulse_eval
+else:
+    import pulse_eval
 
 
 @dataclass
@@ -55,78 +58,28 @@ class EvalArgs:
         return Path(self.checkpoint).parent / "eval" / "posterior_prior_match"
 
 
-def resolve_checkpoint(path: str) -> Path:
-    """Resolve an explicit checkpoint or the latest numeric checkpoint in a run."""
-    checkpoint = Path(path).expanduser().resolve()
-    if checkpoint.is_dir():
-        candidates = [(int(match.group(1)), file) for file in checkpoint.glob("model_*.pt")
-                      if file.is_file() and (match := re.fullmatch(r"model_(\d+)\.pt", file.name))]
-        if not candidates:
-            raise FileNotFoundError(f"No model_<iteration>.pt checkpoints in {checkpoint}")
-        checkpoint = max(candidates)[1]
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
-    return checkpoint
-
-
-def prepare_motion_file(args: EvalArgs, destination: Path) -> Path:
-    """Select motions before loading the simulator; preserve YAML order and names."""
-    import yaml
-
-    scaletrack_root = Path(__file__).resolve().parents[2]
-
-    def existing_path(value: str, relative_to: Path) -> Path:
-        path = Path(value).expanduser()
-        for candidate in (path, scaletrack_root / path, relative_to / path):
-            if candidate.is_file():
-                return candidate.resolve()
-        raise FileNotFoundError(f"Motion file not found: {value}. Supply a local --motion_file YAML.")
-
-    run_dir = Path(args.checkpoint).parent
-    if args.motion_file is None:
-        config_path = run_dir / "params" / "env.yaml"
-        if not config_path.is_file():
-            raise ValueError("Supply --motion_file; the checkpoint has no params/env.yaml.")
-        # BaseLoader reads only strings/containers, without instantiating Isaac Lab's Python YAML tags.
-        with config_path.open() as stream:
-            config = yaml.load(stream, Loader=yaml.BaseLoader)
-        args.motion_file = config["commands"]["motion"]["motion_file"]
-    source = existing_path(args.motion_file, run_dir)
-    with source.open() as stream:
-        motions = yaml.safe_load(stream)
-    if not isinstance(motions, dict) or not motions:
-        raise ValueError(f"Expected a nonempty motion-name to NPZ-path mapping in {source}")
-    selected = list(motions.items())
-    if args.first_n_traj > 0:
-        selected = selected[:args.first_n_traj]
-    selected = {str(name): str(existing_path(path, source.parent)) for name, path in selected}
-    with destination.open("w") as stream:
-        yaml.safe_dump(selected, stream, sort_keys=False)
-    args.motion_file = str(source)
-    return destination
-
-
 # ============== Data Structures ==============
 
 @dataclass
 class TrajectoryLatentData:
-    """Aggregated latent data for a trajectory."""
+    """Aligned PULSE latents and KL values from one motion."""
     traj_name: str
-    n_steps: int = 0
+    posterior_mu: np.ndarray
+    prior_mu: np.ndarray
+    kl_per_dim: np.ndarray
+    latent_std: float
 
-    # Time series (T, latent_dim)
-    posterior_mu: np.ndarray = field(default_factory=lambda: np.array([]))
-    posterior_logvar: np.ndarray = field(default_factory=lambda: np.array([]))
-    prior_mu: np.ndarray = field(default_factory=lambda: np.array([]))
-    prior_logvar: np.ndarray = field(default_factory=lambda: np.array([]))
+    @property
+    def n_steps(self):
+        return len(self.prior_mu)
 
-    # KL per step (T, latent_dim)
-    kl_per_dim: np.ndarray = field(default_factory=lambda: np.array([]))
-    # KL total per step (T,)
-    kl_total: np.ndarray = field(default_factory=lambda: np.array([]))
+    @property
+    def kl_total(self):
+        return self.kl_per_dim.sum(axis=-1)
 
-    # ||μ_q - μ_p|| per step (T,)
-    mu_diff_norm: np.ndarray = field(default_factory=lambda: np.array([]))
+    @property
+    def mu_diff_norm(self):
+        return np.linalg.norm(self.posterior_mu - self.prior_mu, axis=-1)
 
 
 @dataclass
@@ -147,7 +100,6 @@ class DistributionMetrics:
     # Active units (for each threshold)
     active_units_count: Dict[float, int] = field(default_factory=dict)  # threshold -> count
     active_units_ratio: Dict[float, float] = field(default_factory=dict)  # threshold -> ratio
-    active_units_mask: Dict[float, np.ndarray] = field(default_factory=dict)  # threshold -> (latent_dim,) bool
 
     # Posterior variance per dimension: Var_x[μ_q_i(x)]
     posterior_mu_variance: np.ndarray = field(default_factory=lambda: np.array([]))  # (latent_dim,)
@@ -185,158 +137,16 @@ class DistributionMetrics:
     n_collapsed_dims: int = 0
 
     def to_dict(self) -> dict:
-        """Convert to JSON-serializable dict."""
-        return {
-            "n_trajectories": int(self.n_trajectories),
-            "n_samples": int(self.n_samples),
-            "latent_dim": int(self.latent_dim),
-            # KL
-            "kl_per_dim_mean": self.kl_per_dim_mean.tolist() if len(self.kl_per_dim_mean) > 0 else [],
-            "kl_per_dim_std": self.kl_per_dim_std.tolist() if len(self.kl_per_dim_std) > 0 else [],
-            "kl_total_mean": float(self.kl_total_mean),
-            "kl_total_std": float(self.kl_total_std),
-            # Active units
-            "active_units_count": {str(k): int(v) for k, v in self.active_units_count.items()},
-            "active_units_ratio": {str(k): float(v) for k, v in self.active_units_ratio.items()},
-            # Posterior variance
-            "posterior_mu_variance": self.posterior_mu_variance.tolist() if len(self.posterior_mu_variance) > 0 else [],
-            # Mu diff
-            "mu_diff_norm_mean": float(self.mu_diff_norm_mean),
-            "mu_diff_norm_std": float(self.mu_diff_norm_std),
-            "mu_diff_norm_p50": float(self.mu_diff_norm_p50),
-            "mu_diff_norm_p95": float(self.mu_diff_norm_p95),
-            "mu_diff_norm_max": float(self.mu_diff_norm_max),
-            # OOD thresholds
-            "prior_nll_mean": float(self.prior_nll_mean),
-            "prior_nll_std": float(self.prior_nll_std),
-            "prior_nll_p95": float(self.prior_nll_p95),
-            "mahal_dist_mean": float(self.mahal_dist_mean),
-            "mahal_dist_std": float(self.mahal_dist_std),
-            "mahal_dist_p95": float(self.mahal_dist_p95),
-            # Baseline (z = μ_p)
-            "prior_nll_baseline_mean": float(self.prior_nll_baseline_mean),
-            "mahal_dist_baseline_mean": float(self.mahal_dist_baseline_mean),
-            # Interpretation
-            "prior_covers_posterior": bool(self.prior_covers_posterior),
-            "has_collapsed_dims": bool(self.has_collapsed_dims),
-            "n_collapsed_dims": int(self.n_collapsed_dims),
-        }
-
-
-# ============== C1: KL and Active Units Computation ==============
-
-def compute_kl_divergence(
-    mu_q: np.ndarray, logvar_q: np.ndarray,
-    mu_p: np.ndarray, logvar_p: np.ndarray,
-    eps: float = 1e-8
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Compute KL divergence KL(q||p) for diagonal Gaussians.
-
-    KL(q||p) = -0.5 * Σ_i (1 + logvar_q_i - logvar_p_i
-                          - (mu_q_i - mu_p_i)² / exp(logvar_p_i)
-                          - exp(logvar_q_i) / exp(logvar_p_i))
-
-    Args:
-        mu_q: (*, latent_dim) posterior mean
-        logvar_q: (*, latent_dim) posterior log variance
-        mu_p: (*, latent_dim) prior mean
-        logvar_p: (*, latent_dim) prior log variance
-        eps: numerical stability
-
-    Returns:
-        kl_per_dim: (*, latent_dim) KL per dimension
-        kl_total: (*,) total KL
-    """
-    var_p = np.exp(logvar_p) + eps
-    var_q = np.exp(logvar_q) + eps
-
-    kl_per_dim = 0.5 * (
-        logvar_p - logvar_q  # log(var_p / var_q)
-        + var_q / var_p  # var_q / var_p
-        + (mu_q - mu_p) ** 2 / var_p  # (mu_q - mu_p)^2 / var_p
-        - 1  # -1
-    )
-
-    kl_total = kl_per_dim.sum(axis=-1)
-    return kl_per_dim, kl_total
-
-
-def compute_prior_nll(
-    z: np.ndarray,
-    mu_p: np.ndarray,
-    logvar_p: np.ndarray,
-    eps: float = 1e-8
-) -> np.ndarray:
-    """
-    Compute negative log likelihood under prior: -log p(z|c).
-
-    For diagonal Gaussian:
-    NLL = 0.5 * Σ_i (logvar_p_i + (z_i - mu_p_i)² / exp(logvar_p_i) + log(2π))
-
-    Args:
-        z: (*, latent_dim) latent samples
-        mu_p: (*, latent_dim) prior mean
-        logvar_p: (*, latent_dim) prior log variance
-
-    Returns:
-        nll: (*,) negative log likelihood
-    """
-    var_p = np.exp(logvar_p) + eps
-    log_2pi = np.log(2 * np.pi)
-
-    nll_per_dim = 0.5 * (logvar_p + (z - mu_p) ** 2 / var_p + log_2pi)
-    nll = nll_per_dim.sum(axis=-1)
-    return nll
-
-
-def compute_mahalanobis_distance(
-    z: np.ndarray,
-    mu_p: np.ndarray,
-    logvar_p: np.ndarray,
-    eps: float = 1e-8
-) -> np.ndarray:
-    """
-    Compute Mahalanobis distance (diagonal simplified version).
-
-    D²(z; c) = Σ_i ((z_i - μ_p_i) / σ_p_i)²
-
-    Args:
-        z: (*, latent_dim) latent samples
-        mu_p: (*, latent_dim) prior mean
-        logvar_p: (*, latent_dim) prior log variance
-
-    Returns:
-        dist: (*,) squared Mahalanobis distance
-    """
-    std_p = np.exp(0.5 * logvar_p) + eps
-    normalized_diff = (z - mu_p) / std_p
-    dist = (normalized_diff ** 2).sum(axis=-1)
-    return dist
-
-
-
-def latent_eval_failure(env, root_height_threshold: float):
-    """Match the source evaluator's fall/invalid-state guard, before auto-reset."""
-    import torch
-
-    motion = env.command_manager.get_term("motion")
-    robot = motion.robot.data
-    finite = torch.isfinite(robot.root_state_w).all(dim=-1)
-    finite &= torch.isfinite(robot.joint_pos).all(dim=-1) & torch.isfinite(robot.joint_vel).all(dim=-1)
-    height_error = (robot.root_pos_w[:, 2] - motion.anchor_pos_w[:, 2]).abs()
-    return ~finite | (height_error > root_height_threshold)
+        return {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in vars(self).items()}
 
 
 def collect_latent_data(env, policy, args: EvalArgs, simulation_app) -> List[TrajectoryLatentData]:
     """Evaluate each selected motion once, excluding auto-reset and padded rows."""
     import torch
 
-    motion = env.unwrapped.command_manager.get_term("motion")
+    motion = env.motion
     motion.is_evaluating = True  # Reset each assigned motion to frame zero.
     n_motions = motion.num_motion
-    if args.first_n_traj > 0:
-        n_motions = min(n_motions, args.first_n_traj)
     generator = torch.Generator(device=env.device).manual_seed(args.seed)
     trajectories = []
 
@@ -360,28 +170,18 @@ def collect_latent_data(env, policy, args: EvalArgs, simulation_app) -> List[Tra
                 if rows.numel() == 0:
                     break
                 active_obs = obs[rows]
-                proprio = torch.cat([active_obs[key] for key in policy.obs_groups["policy"]], dim=-1)
-                if policy.posterior_type == "mlp":
-                    target = torch.cat([active_obs[key] for key in policy.obs_groups["target"]], dim=-1)
-                    mu_q, logvar_q = policy.posterior.encode(target, proprio)
-                else:
-                    mu_q, logvar_q = policy.posterior.encode(
-                        torch.cat([active_obs[key] for key in policy.obs_groups["posterior_policy"]], dim=-1),
-                        torch.cat([active_obs[key] for key in policy.obs_groups["posterior_action"]], dim=-1),
-                        policy.posterior_task_embedder(
-                            torch.cat([active_obs[key] for key in policy.obs_groups["posterior_task"]], dim=-1)
-                        ),
-                    )
-                mu_p, logvar_p = policy.prior.encode(proprio)
-                stats = torch.stack((mu_q, logvar_q, mu_p, logvar_p), dim=1)
+                proprio = active_obs[policy.proprio_key]
+                latents = policy.encode(active_obs)
+                mu_q, mu_p = latents.mu_q, latents.mu_p
+                stats = torch.stack((mu_q, mu_p, policy.kl_per_dim(latents)), dim=1)
                 if not torch.isfinite(stats).all():
                     raise RuntimeError("Non-finite encoder outputs; refusing to report invalid distribution metrics.")
 
-                mu, logvar = (mu_q, logvar_q) if args.decode_source == "posterior" else (mu_p, logvar_p)
+                mu = mu_q if args.decode_source == "posterior" else mu_p
                 latent = mu
                 if args.use_stochastic:
                     noise = torch.randn(mu.shape, device=mu.device, dtype=mu.dtype, generator=generator)
-                    latent = mu + args.temperature * (0.5 * logvar).exp() * noise
+                    latent = mu + args.temperature * policy.latent_std * noise
                 decoded = policy.decoder(latent, proprio)
                 if not torch.isfinite(decoded).all():
                     raise RuntimeError("Non-finite decoded actions; evaluation stopped before stepping the simulator.")
@@ -399,19 +199,14 @@ def collect_latent_data(env, policy, args: EvalArgs, simulation_app) -> List[Tra
                 values = np.stack(buffers[row])
                 traj = TrajectoryLatentData(
                     traj_name=str(motion.motion_names[motion_id]),
-                    n_steps=len(values),
-                    posterior_mu=values[:, 0], posterior_logvar=values[:, 1],
-                    prior_mu=values[:, 2], prior_logvar=values[:, 3],
+                    posterior_mu=values[:, 0],
+                    prior_mu=values[:, 1],
+                    kl_per_dim=values[:, 2],
+                    latent_std=policy.latent_std,
                 )
-                traj.kl_per_dim, traj.kl_total = compute_kl_divergence(
-                    traj.posterior_mu, traj.posterior_logvar, traj.prior_mu, traj.prior_logvar
-                )
-                traj.mu_diff_norm = np.linalg.norm(traj.posterior_mu - traj.prior_mu, axis=-1)
                 trajectories.append(traj)
                 print(f"  {traj.traj_name}: {traj.n_steps}/{int(lengths[row])} steps, "
                       f"mean KL={traj.kl_total.mean():.4f}")
-    if not trajectories:
-        raise ValueError("No trajectories were collected.")
     return trajectories
 
 
@@ -432,13 +227,8 @@ def compute_distribution_metrics(
     """Compute aggregated metrics from trajectory data."""
     metrics = DistributionMetrics()
 
-    if not trajectories:
-        return metrics
-
     # Collect all data
     all_posterior_mu = np.concatenate([t.posterior_mu for t in trajectories], axis=0)
-    all_prior_mu = np.concatenate([t.prior_mu for t in trajectories], axis=0)
-    all_prior_logvar = np.concatenate([t.prior_logvar for t in trajectories], axis=0)
     all_kl_per_dim = np.concatenate([t.kl_per_dim for t in trajectories], axis=0)
     all_kl_total = np.concatenate([t.kl_total for t in trajectories], axis=0)
     all_mu_diff_norm = np.concatenate([t.mu_diff_norm for t in trajectories], axis=0)
@@ -459,7 +249,6 @@ def compute_distribution_metrics(
 
     for threshold in active_thresholds:
         active_mask = metrics.posterior_mu_variance > threshold
-        metrics.active_units_mask[threshold] = active_mask
         metrics.active_units_count[threshold] = int(active_mask.sum())
         metrics.active_units_ratio[threshold] = float(active_mask.mean())
 
@@ -470,34 +259,17 @@ def compute_distribution_metrics(
     metrics.mu_diff_norm_p95 = float(np.percentile(all_mu_diff_norm, 95))
     metrics.mu_diff_norm_max = float(all_mu_diff_norm.max())
 
-    # ===== C2: OOD Scoring =====
-    # Test BOTH posterior and prior as z sources (no randomness, use mean directly)
-    #
-    # Posterior z = μ_q: This is what tracking uses. Measures how well prior covers posterior.
-    # Prior z = μ_p: This is a baseline (should score well since z is from prior itself).
-
-    # --- Posterior as z (z = μ_q) ---
-    z_posterior = all_posterior_mu
-
-    prior_nll_posterior = compute_prior_nll(z_posterior, all_prior_mu, all_prior_logvar)
-    metrics.prior_nll_mean = float(prior_nll_posterior.mean())
-    metrics.prior_nll_std = float(prior_nll_posterior.std())
-    metrics.prior_nll_p95 = float(np.percentile(prior_nll_posterior, ood_percentile))
-
-    mahal_dist_posterior = compute_mahalanobis_distance(z_posterior, all_prior_mu, all_prior_logvar)
-    metrics.mahal_dist_mean = float(mahal_dist_posterior.mean())
-    metrics.mahal_dist_std = float(mahal_dist_posterior.std())
-    metrics.mahal_dist_p95 = float(np.percentile(mahal_dist_posterior, ood_percentile))
-
-    # --- Prior as z (z = μ_p, baseline) ---
-    z_prior = all_prior_mu
-
-    prior_nll_prior = compute_prior_nll(z_prior, all_prior_mu, all_prior_logvar)
-    mahal_dist_prior = compute_mahalanobis_distance(z_prior, all_prior_mu, all_prior_logvar)
-
-    # Store prior baseline scores (should be near 0 for Mahalanobis, low for NLL)
-    metrics.prior_nll_baseline_mean = float(prior_nll_prior.mean())
-    metrics.mahal_dist_baseline_mean = float(mahal_dist_prior.mean())
+    # The fixed, shared variance gives D² = 2 KL and NLL(μq) = NLL(μp) + KL.
+    std = trajectories[0].latent_std
+    baseline = metrics.latent_dim * (np.log(std) + 0.5 * np.log(2 * np.pi))
+    kl_threshold = float(np.percentile(all_kl_total, ood_percentile))
+    metrics.prior_nll_baseline_mean = float(baseline)
+    metrics.prior_nll_mean = metrics.prior_nll_baseline_mean + metrics.kl_total_mean
+    metrics.prior_nll_std = metrics.kl_total_std
+    metrics.prior_nll_p95 = metrics.prior_nll_baseline_mean + kl_threshold
+    metrics.mahal_dist_mean = 2 * metrics.kl_total_mean
+    metrics.mahal_dist_std = 2 * metrics.kl_total_std
+    metrics.mahal_dist_p95 = 2 * kl_threshold
 
     # ===== Interpretation =====
     # Prior covers posterior if mean Mahalanobis distance is small
@@ -507,7 +279,7 @@ def compute_distribution_metrics(
     # Check for collapsed dimensions (very low variance)
     collapse_threshold = 1e-4
     collapsed_mask = metrics.posterior_mu_variance < collapse_threshold
-    metrics.has_collapsed_dims = collapsed_mask.any()
+    metrics.has_collapsed_dims = bool(collapsed_mask.any())
     metrics.n_collapsed_dims = int(collapsed_mask.sum())
 
     return metrics
@@ -523,15 +295,9 @@ def plot_distribution_analysis(
     ood_percentile: float = 95.0,
 ):
     """Generate C3 visualization plots."""
-    try:
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
-    except ImportError:
-        print("Warning: matplotlib not available, skipping plots")
-        return
-
-    save_dir.mkdir(parents=True, exist_ok=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
     # Collect all data
     all_posterior_mu = np.concatenate([t.posterior_mu for t in trajectories], axis=0)
@@ -662,18 +428,11 @@ def plot_distribution_analysis(
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     fig.suptitle(f"C2: OOD Score Distributions - Posterior vs Prior Baseline: {exp_name}", fontsize=14)
 
-    # Compute OOD scores for BOTH z sources
-    all_prior_logvar = np.concatenate([t.prior_logvar for t in trajectories], axis=0)
-
-    # z = μ_q (posterior mean) - what tracking uses
-    z_posterior = all_posterior_mu
-    prior_nll_posterior = compute_prior_nll(z_posterior, all_prior_mu, all_prior_logvar)
-    mahal_dist_posterior = compute_mahalanobis_distance(z_posterior, all_prior_mu, all_prior_logvar)
-
-    # z = μ_p (prior mean) - baseline (should score well)
-    z_prior = all_prior_mu
-    prior_nll_prior = compute_prior_nll(z_prior, all_prior_mu, all_prior_logvar)
-    mahal_dist_prior = compute_mahalanobis_distance(z_prior, all_prior_mu, all_prior_logvar)
+    kl = np.concatenate([t.kl_total for t in trajectories])
+    prior_nll_prior = np.full_like(kl, metrics.prior_nll_baseline_mean)
+    prior_nll_posterior = prior_nll_prior + kl
+    mahal_dist_prior = np.zeros_like(kl)
+    mahal_dist_posterior = 2 * kl
 
     # Top-Left: Prior NLL comparison
     ax = axes[0, 0]
@@ -767,40 +526,25 @@ def plot_distribution_analysis(
 
 
 def save_results(args: EvalArgs, trajectories: List[TrajectoryLatentData], metrics: DistributionMetrics):
-    """Keep the original metric/NPZ schema, rooted in the checkpoint directory."""
+    """Save distribution metrics and aligned per-motion arrays."""
     save_dir = args.save_dir
     save_dir.mkdir(parents=True, exist_ok=True)
     results_data = {
-        "config": {
-            "exp_name": args.exp_name,
-            "checkpoint": args.checkpoint,
-            "motion_file": args.motion_file,
-            "num_envs": args.num_envs,
-            "decode_source": args.decode_source,
-            "use_stochastic": args.use_stochastic,
-            "temperature": args.temperature if args.use_stochastic else None,
-            "first_n_traj": args.first_n_traj,
-            "max_steps": args.max_steps,
-            "root_height_threshold": args.root_height_threshold,
-            "active_unit_thresholds": args.active_unit_thresholds,
-            "ood_percentile": args.ood_percentile,
-            "seed": args.seed,
-        },
+        "config": dict(asdict(args), exp_name=args.exp_name),
         "metrics": metrics.to_dict(),
         "trajectories": [],
     }
-    # Validate JSON numbers before writing any report (json otherwise accepts NaN/Infinity).
-    json.dumps(results_data, allow_nan=False)
     for index, traj in enumerate(trajectories):
         safe_name = re.sub(r"[^\w.-]+", "_", traj.traj_name)[:160]
         filename = f"traj_{index:05d}_{safe_name}.npz"
         results_data["trajectories"].append({"name": traj.traj_name, "n_steps": traj.n_steps, "file": filename})
+        logvar = np.full_like(traj.prior_mu, 2 * np.log(traj.latent_std))
         np.savez(
             save_dir / filename,
             posterior_mu=traj.posterior_mu,
-            posterior_logvar=traj.posterior_logvar,
+            posterior_logvar=logvar,
             prior_mu=traj.prior_mu,
-            prior_logvar=traj.prior_logvar,
+            prior_logvar=logvar,
             kl_per_dim=traj.kl_per_dim,
             kl_total=traj.kl_total,
             mu_diff_norm=traj.mu_diff_norm,
@@ -841,8 +585,7 @@ def print_summary(metrics: DistributionMetrics, args: EvalArgs):
     print("C1: KL Divergence Statistics")
     print(f"{'='*40}")
     print(f"  KL total: {metrics.kl_total_mean:.4f} ± {metrics.kl_total_std:.4f}")
-    if len(metrics.kl_per_dim_mean) > 0:
-        print(f"  KL per-dim range: [{metrics.kl_per_dim_mean.min():.4f}, {metrics.kl_per_dim_mean.max():.4f}]")
+    print(f"  KL per-dim range: [{metrics.kl_per_dim_mean.min():.4f}, {metrics.kl_per_dim_mean.max():.4f}]")
 
     print(f"\nActive Units (Var_x[μ_q_i] > τ):")
     for threshold, count in sorted(metrics.active_units_count.items()):
@@ -903,114 +646,29 @@ def print_config_summary(args: EvalArgs):
     print()
 
 
-def main():
-    from isaaclab.app import AppLauncher
+def evaluate(env, policy, args, simulation_app):
+    trajectories = collect_latent_data(env, policy, args, simulation_app)
+    metrics = compute_distribution_metrics(trajectories, args.active_unit_thresholds, args.ood_percentile)
+    print_summary(metrics, args)
+    save_results(args, trajectories, metrics)
+    if args.save_plots:
+        plot_distribution_analysis(trajectories, metrics, args.save_dir, args.exp_name, args.ood_percentile)
 
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--motion_file", help="Motion YAML; defaults to params/env.yaml's training motion file.")
-    parser.add_argument("--num_envs", type=int, default=1)
-    parser.add_argument("--first_n_traj", type=int, default=5, help="First N motions in YAML order; <= 0 selects all.")
-    parser.add_argument("--max_steps", type=int, default=0, help="Per-motion step cap; 0 plays the full motion.")
+    pulse_eval.add_rollout_args(parser, first_n_traj=5)
     parser.add_argument("--decode_source", choices=("posterior", "prior"), default="posterior")
     parser.add_argument("--use_stochastic", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--active_unit_thresholds", type=float, nargs="+", default=[1e-3, 1e-2])
     parser.add_argument("--ood_percentile", type=float, default=95.0)
-    parser.add_argument("--root_height_threshold", type=float, default=0.3, help="Fall cutoff in meters.")
-    parser.add_argument("--save_plots", action=argparse.BooleanOptionalAction, default=True)
-    AppLauncher.add_app_launcher_args(parser)
-    # AppLauncher pre-parses arguments, so required inputs must be registered afterward.
-    parser.add_argument("--checkpoint", required=True, help="Student .pt checkpoint or run directory (latest iteration).")
-    args_cli, hydra_args = parser.parse_known_args()
-    if args_cli.num_envs < 1 or args_cli.max_steps < 0:
-        parser.error("--num_envs must be positive and --max_steps must be nonnegative")
-    if not np.isfinite(args_cli.temperature) or args_cli.temperature < 0:
-        parser.error("--temperature must be finite and nonnegative")
-    if not 0 < args_cli.ood_percentile < 100:
+    args, cli = pulse_eval.parse_args(parser, EvalArgs)
+    if not 0 < args.ood_percentile < 100:
         parser.error("--ood_percentile must lie strictly between 0 and 100")
-    if not np.isfinite(args_cli.root_height_threshold) or args_cli.root_height_threshold <= 0:
-        parser.error("--root_height_threshold must be finite and positive")
-    if any(not np.isfinite(t) or t < 0 for t in args_cli.active_unit_thresholds):
+    if any(not np.isfinite(t) or t < 0 for t in args.active_unit_thresholds):
         parser.error("--active_unit_thresholds must be finite and nonnegative")
-
-    import torch
-    from my_rsl_rl.modules import VAEPolicy
-
-    args = EvalArgs(**{name: getattr(args_cli, name) for name in EvalArgs.__dataclass_fields__})
-    # Fail on legacy/malformed checkpoints before paying the simulator startup cost.
-    try:
-        args.checkpoint = str(resolve_checkpoint(args.checkpoint))
-        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        if checkpoint.get("format_version") != 1:
-            raise ValueError(f"Unsupported distillation checkpoint version: {checkpoint.get('format_version')}")
-        policy = VAEPolicy.from_checkpoint(checkpoint)
-    except (FileNotFoundError, ValueError, KeyError, RuntimeError) as error:
-        parser.error(str(error))
-
-    print(f"Checkpoint: {args.checkpoint}")
-    print(f"Output: {args.save_dir}")
     print_config_summary(args)
-    sys.argv = [sys.argv[0]] + hydra_args
-    with tempfile.TemporaryDirectory(prefix="scaletrack_posterior_prior_") as temp_dir:
-        motion_file = prepare_motion_file(args, Path(temp_dir) / "motions.yaml")
-        simulation_app = AppLauncher(args_cli).app
-        try:
-            import gymnasium as gym
-            from isaaclab.envs import ManagerBasedRLEnvCfg
-            from isaaclab.managers import TerminationTermCfg
-            from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
-            from isaaclab_tasks.utils.hydra import hydra_task_config
-
-            import scaletrack.tasks  # noqa: F401
-            from scaletrack.utils.distillation_wrapper import DistillationVecEnvWrapper
-
-            @hydra_task_config(checkpoint["task_name"], "rsl_rl_cfg_entry_point")
-            def evaluate(env_cfg: ManagerBasedRLEnvCfg, agent_cfg):
-                env_cfg.scene.num_envs = args.num_envs
-                env_cfg.seed = args.seed
-                torch.manual_seed(args.seed)
-                np.random.seed(args.seed)
-                if args_cli.device is not None:
-                    env_cfg.sim.device = args_cli.device
-                env_cfg.commands.motion.motion_file = str(motion_file)
-                env_cfg.commands.motion.test_motion_file = ""
-                env_cfg.commands.motion.enable_reset_disturbance = False
-                env_cfg.commands.motion.debug_vis = False
-                for group in vars(env_cfg.observations).values():
-                    if hasattr(group, "enable_corruption"):
-                        group.enable_corruption = False
-                for name, term in list(vars(env_cfg.events).items()):
-                    if hasattr(term, "mode"):
-                        setattr(env_cfg.events, name, None)
-                # Only motion-end and fall/invalid-state resets should end collection.
-                for name, term in list(vars(env_cfg.terminations).items()):
-                    if name != "motion_time_out" and hasattr(term, "func"):
-                        setattr(env_cfg.terminations, name, None)
-                env_cfg.terminations.latent_eval_failure = TerminationTermCfg(
-                    func=latent_eval_failure, params={"root_height_threshold": args.root_height_threshold}
-                )
-                env = gym.make(checkpoint["task_name"], cfg=env_cfg)
-                try:
-                    env = DistillationVecEnvWrapper(RslRlVecEnvWrapper(env), checkpoint["observation_config"])
-                    env.validate_action_config(checkpoint["action_config"])
-                    policy.to(env.device)
-                    trajectories = collect_latent_data(env, policy, args, simulation_app)
-                    metrics = compute_distribution_metrics(
-                        trajectories, args.active_unit_thresholds, args.ood_percentile
-                    )
-                    print_summary(metrics, args)
-                    save_results(args, trajectories, metrics)
-                    if args.save_plots:
-                        plot_distribution_analysis(
-                            trajectories, metrics, args.save_dir, args.exp_name, args.ood_percentile
-                        )
-                finally:
-                    env.close()
-
-            evaluate()
-        finally:
-            simulation_app.close()
+    pulse_eval.run_evaluation(args, cli, pulse_eval.latent_eval_failure, evaluate)
 
 
 if __name__ == "__main__":

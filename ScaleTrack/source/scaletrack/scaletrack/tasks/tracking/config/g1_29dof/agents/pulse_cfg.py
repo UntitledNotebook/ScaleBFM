@@ -12,7 +12,6 @@ class DistillationObservationCfg:
 class DistillationTeacherCfg:
     checkpoint: str = ""
     policy: dict = {
-        "class_name": "ActorCriticHumanoidTransformer",
         "embedding_dim": 384,
         "num_heads": 6,
         "ff_dim": 384,
@@ -26,14 +25,19 @@ class DistillationTeacherCfg:
 
 
 @configclass
-class G1DistillationRunnerCfg(RslRlBaseRunnerCfg):
-    class_name: str = "DistillationRunner"
+class G1PulseRunnerCfg(RslRlBaseRunnerCfg):
+    class_name: str = "PulseOnPolicyRunner"
     task_name: str = "G1-BFM-Distillation-Tracking"
-    num_steps_per_env: int = 1
-    max_iterations: int = 400000
-    save_interval: int = 10000
+    # Preserve the previous 400k control steps per environment and 10k-step save interval.
+    num_steps_per_env: int = 4
+    max_iterations: int = 100000
+    save_interval: int = 2500
     eval_during_training: bool = True
-    eval_interval: int = 10000
+    latent_log_interval: int = 100
+    adaptive_sampling: str = "uniform"
+    success_discount_coef: float = 0.999  # Per 64 control steps, matching the tracking runner.
+    eval_interval: int = 2500
+    prior_height_threshold: float = 0.35
     eval_max_steps: int = 1000
     eval_metric_keys: list[str] = [
         "error_anchor_height", "error_anchor_rot", "error_anchor_pos",
@@ -42,41 +46,30 @@ class G1DistillationRunnerCfg(RslRlBaseRunnerCfg):
         "error_joint_pos", "error_joint_vel",
     ]
     success_metric_dict: dict = {"error_body_pos_g": 0.5}
-    command_name: str = "motion"
-    experiment_name: str = "g1_bfm_distillation"
+    experiment_name: str = "g1_bfm_pulse"
     run_name: str = "debug"
     wandb_project: str = "ScaleBFM"
     neptune_project: str = "ScaleBFM"
     empirical_normalization: bool = False
     obs_groups: dict = {
         "policy": ["student_proprio"],
-        "posterior_policy": ["policy"],
-        "posterior_task": ["policy_task"],
-        "posterior_action": ["action"],
+        "target": ["policy_task"],
     }
     observation: DistillationObservationCfg = DistillationObservationCfg()
     teacher: DistillationTeacherCfg = DistillationTeacherCfg()
     policy: dict = {
-        "class_name": "VAEPolicy",
         "hidden_dim": 256,
         "latent_dim": 32,
-        "posterior_type": "transformer",
-        "posterior_cfg": {
-            "embedding_dim": 256,
-            "num_heads": 4,
-            "ff_dim": 256,
-            "num_layers": 4,
-        },
+        "frame_dim": 128,
+        "latent_std": 0.3,
     }
     algorithm: dict = {
-        "class_name": "Distillation",
         "num_learning_epochs": 5,
-        "learning_rate": 8.0e-4,
+        "num_mini_batches": 4,
+        "learning_rate": 5.0e-4,
         "weight_decay": 0.01,
         "max_grad_norm": 1.0,
         "kl_weight": 0.01,
-        "temporal_weight": 0.0,
-        "schedule": "cosine_annealing",
-        "schedule_iterations": 400000,
+        "temporal_weight": 0.005,
         "min_learning_rate": 1.0e-6,
     }

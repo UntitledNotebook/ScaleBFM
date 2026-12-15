@@ -30,12 +30,10 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import scaletrack.tasks  # noqa: F401
 from scaletrack.utils.distillation_wrapper import DistillationVecEnvWrapper
-from my_rsl_rl.modules import VAEPolicy
+from my_rsl_rl.modules import load_pulse_policy
 
 
 checkpoint = torch.load(args_cli.checkpoint, map_location="cpu", weights_only=True)
-if checkpoint["format_version"] != 1:
-    raise ValueError(f"Unsupported distillation checkpoint version: {checkpoint['format_version']}")
 
 
 @hydra_task_config(checkpoint["task_name"], "rsl_rl_cfg_entry_point")
@@ -45,15 +43,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg):
         env_cfg.sim.device = args_cli.device
     env_cfg.commands.motion.motion_file = args_cli.motion_file
     env_cfg.commands.motion.enable_reset_disturbance = False
-    for group in vars(env_cfg.observations).values():
-        if hasattr(group, "enable_corruption"):
-            group.enable_corruption = False
-    for term in vars(env_cfg.terminations).values():
-        if hasattr(term, "params") and "disable_flag" in term.params:
-            term.params["disable_flag"] = True
-    for term in vars(env_cfg.events).values():
-        if getattr(term, "mode", None) in ("reset", "interval") and "disable_flag" in term.params:
-            term.params["disable_flag"] = True
+    env_cfg.observations.policy.enable_corruption = False
+    env_cfg.observations.policy_task.enable_corruption = False
+    env_cfg.terminations.time_out = None
+    env_cfg.terminations.body_pos = None
+    env_cfg.events.push_robot = None
 
     env = gym.make(checkpoint["task_name"], cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     env.unwrapped.command_manager.get_term("motion").is_evaluating = True
@@ -65,9 +59,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg):
             video_length=args_cli.video_length,
             disable_logger=True,
         )
-    env = DistillationVecEnvWrapper(RslRlVecEnvWrapper(env), checkpoint["observation_config"])
-    env.validate_action_config(checkpoint["action_config"])
-    policy = VAEPolicy.from_checkpoint(checkpoint, device=env.device)
+    env = DistillationVecEnvWrapper.from_checkpoint(RslRlVecEnvWrapper(env), checkpoint)
+    policy = load_pulse_policy(checkpoint, device=env.device)
 
     obs, _ = env.reset()
     timestep = 0

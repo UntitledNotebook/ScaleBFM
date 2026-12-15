@@ -262,6 +262,64 @@ python -m torch.distributed.run \
 >
 > The test set is handled differently. Every rank evaluates the complete test set, then rank zero combines the per-rank results and averages them. These repeated evaluations provide a more accurate and stable estimate of test performance without requiring an extensive repeated evaluation of the much larger training set.
 
+### Distill a frozen tracker into a residual PULSE policy
+
+Run from `ScaleTrack/` using the Python environment from section 1. The default teacher architecture matches the XL checkpoint described in section 6. For a short end-to-end check, use the example motions and enable one evaluation during training.
+
+```bash
+python source/scaletrack/scaletrack/tasks/tracking/scripts/train_pulse.py \
+  --teacher_checkpoint logs/rsl_rl/g1_bfm_tracking_exp/humanoid_transformer_xl/model_22200.pt \
+  --motion_file source/scaletrack/data/example/example.yaml \
+  --run_name pulse_example --num_envs 16 --max_iterations 3 --headless \
+  agent.eval_interval=2 agent.eval_max_steps=12 agent.save_interval=2
+```
+
+For a full run, select your training YAML and remove the short-run overrides. The [PULSE config](source/scaletrack/scaletrack/tasks/tracking/config/g1_29dof/agents/pulse_cfg.py) defaults to 100,000 iterations of four steps per environment, five epochs and four minibatches of whole environment sequences. For multiple GPUs, launch the same script with `torchrun` and `--distributed`.
+
+The frozen tracker labels each state before the student steps the simulator. The student shares the six `policy_task` frames with the tracker. It scales only the timestamp by 1/32 and applies a shared 253-to-128 ELU layer to each frame. The posterior MLP reads the ordered, flattened frames and 93 proprioceptive features. The prior and decoder need no reference. The decoder emits 29 raw actions in tracker joint order, and Isaac Lab applies the joint scales and default pose once.
+
+The posterior mean is `mu_p + delta`. Both Gaussians use `agent.policy.latent_std=0.3`. Each update minimizes action MSE, mean per-coordinate KL (`0.5 * (delta / latent_std)^2`, weight 0.01), and mean squared changes in the full posterior mean (weight 0.005). The temporal term backpropagates through both frames and excludes resets and timeouts. Keep `agent.num_steps_per_env` at least two while this term is enabled.
+
+TensorBoard reports all three losses, valid frame pairs and per-coordinate latent statistics. Evaluation measures posterior tracking and runs the deterministic prior from the same motion starts. Prior survival is capped by the clip and evaluation horizon. Pelvis height below 0.35 m ends the prior measurement, so deep crouches can shorten it.
+
+Add `--test_motion_file path/to/test.yaml` to evaluate a separate motion set at each `agent.eval_interval`. TensorBoard records training motions under `Eval/` and test motions under `Eval_Test/`. Distributed runs split training motions across ranks and evaluate the full test set on every rank. Only training metrics update the sampling weights. The runner then switches back to training motions and resamples.
+
+Choose a training motion sampler with `--adaptive_sampling`. All ranks share the same weights.
+
+| Mode | Weight after training-set evaluation |
+| --- | --- |
+| `uniform` (default) | All motions have equal weight. |
+| `tracking_failure` | Divide failed motion weights by `d`, multiply successful ones by `d`, then clamp to [0.03, 1]. A motion fails if any configured error exceeds its threshold during the clip. |
+| `kl` | Use `0.03 + 0.97 * mean_KL / max_mean_KL`, averaging over frames within each motion. All-zero KL gives equal weights. |
+
+The tracking discount is defined per 64 control steps. PULSE uses `d = success_discount_coef ** (eval_interval * num_steps_per_env / 64)`, about 0.855 at the defaults.
+
+To resume the example after iteration 2, keep the same teacher and add one more training iteration.
+
+```bash
+python source/scaletrack/scaletrack/tasks/tracking/scripts/train_pulse.py \
+  --teacher_checkpoint logs/rsl_rl/g1_bfm_tracking_exp/humanoid_transformer_xl/model_22200.pt \
+  --motion_file source/scaletrack/data/example/example.yaml \
+  --resume --load_run pulse_example --checkpoint model_2.pt \
+  --run_name pulse_continued --num_envs 16 --max_iterations 1 --headless \
+  agent.eval_interval=2 agent.eval_max_steps=12 agent.save_interval=2
+```
+
+`--load_run` selects a run under `logs/rsl_rl/<experiment_name>/`. Omit `--checkpoint` to select the latest matching model. `--max_iterations` adds iterations to the saved count. The runner restores the student, AdamW, the cosine scheduler and training counters. The learning rate stays at its minimum after the original schedule ends. The simulator starts new episodes. To restore adaptive weights, pass the same sampling mode and training motions in the same order.
+
+Replay the residual PULSE checkpoint or inspect its latent distributions with the following commands. Both evaluators read the training motion file from `params/env.yaml` unless you supply `--motion_file`. Relative YAML and NPZ paths resolve from `ScaleTrack/`. Use `--no-save_plots` to skip plotting or `--from_debug_logs` on the continuity script to recompute B1 metrics from saved trajectories without starting Isaac Lab.
+
+```bash
+run=logs/rsl_rl/g1_bfm_pulse/pulse_example
+scripts=source/scaletrack/scaletrack/tasks/tracking/scripts
+python "$scripts/play_distillation.py" --checkpoint "$run/model_3.pt" \
+  --motion_file source/scaletrack/data/example/example.yaml
+python "$scripts/eval/eval_posterior_prior_match.py" --checkpoint "$run" --headless
+python "$scripts/eval/eval_latent_continuity.py" --checkpoint "$run" --headless
+```
+
+Run the CPU tests with `python -m pytest -q tests/pulse`.
+
 ## 🎮 6. Play a policy
 
 Load a saved checkpoint and replay a motion set in simulation:
